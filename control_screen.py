@@ -11,6 +11,14 @@ from PyQt6.QtSvgWidgets import QGraphicsSvgItem
 
 from drawings import create_drawing_item
 
+import sys
+from pathlib import Path
+
+def get_settings_path() -> Path:
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).parent / "map_settings.json"
+    return Path("map_settings.json")
+
 
 class ControlScreen(QMainWindow):
     map_loaded = pyqtSignal(str, float)
@@ -64,6 +72,8 @@ class ControlScreen(QMainWindow):
         self._preview_item = None
         self._calibrating_start = None
         self._calibration_item = None
+        self.selected_index = None
+        self._selection_outline = None
 
         # --- Row 1: Map & Scale Controls ---
         controls_layout = QHBoxLayout()
@@ -121,6 +131,7 @@ class ControlScreen(QMainWindow):
 
         tools = [
             ("Pan", "pan"),
+            ("Select", "select"),
             ("Free Draw", "freehand"),
             ("Circle", "circle"),
             ("Rect", "rect"),
@@ -153,19 +164,24 @@ class ControlScreen(QMainWindow):
         self.opacity_spin.setSingleStep(10)
         self.opacity_spin.setSuffix("%")
         self.opacity_spin.setValue(self.fill_opacity)
-        self.opacity_spin.valueChanged.connect(lambda v: setattr(self, "fill_opacity", v))
+        self.opacity_spin.valueChanged.connect(self._on_opacity_changed)
         draw_layout.addWidget(self.opacity_spin)
 
         draw_layout.addWidget(QLabel("Width:"))
         self.width_spin = QSpinBox()
         self.width_spin.setRange(0, 50)
         self.width_spin.setValue(self.draw_width)
-        self.width_spin.valueChanged.connect(lambda v: setattr(self, "draw_width", v))
+        self.width_spin.valueChanged.connect(self._on_width_changed)
         draw_layout.addWidget(self.width_spin)
 
         self.undo_button = QPushButton("Undo")
         self.undo_button.clicked.connect(self._undo_drawing)
         draw_layout.addWidget(self.undo_button)
+
+        self.delete_selected_button = QPushButton("Delete Selected")
+        self.delete_selected_button.setEnabled(False)
+        self.delete_selected_button.clicked.connect(self._delete_selected_drawing)
+        draw_layout.addWidget(self.delete_selected_button)
 
         self.clear_drawings_button = QPushButton("Clear Drawings")
         self.clear_drawings_button.clicked.connect(self._clear_drawings)
@@ -178,22 +194,106 @@ class ControlScreen(QMainWindow):
 
     def _set_tool(self, tool_id: str):
         self.active_tool = tool_id
-        if tool_id == "pan":
+        if tool_id != "select":
+            self._select_drawing(None)
+        if tool_id in ("pan", "select"):
             self.view.setCursor(Qt.CursorShape.ArrowCursor)
         else:
             self.view.setCursor(Qt.CursorShape.CrossCursor)
+
+    def _select_drawing(self, index):
+        if self._selection_outline and self._selection_outline.scene():
+            self.scene.removeItem(self._selection_outline)
+        self._selection_outline = None
+        self.selected_index = index
+
+        if index is None or not (0 <= index < len(self.drawing_items)):
+            self.selected_index = None
+            self.delete_selected_button.setEnabled(False)
+            return
+
+        self.delete_selected_button.setEnabled(True)
+        item = self.drawing_items[index]
+        data = self.drawings[index]
+
+        # Highlight the selected shape on the GM screen only
+        pen = QPen(QColor("#00ffcc"), 2, Qt.PenStyle.DashLine)
+        pen.setCosmetic(True)
+        self._selection_outline = QGraphicsRectItem(item.boundingRect().adjusted(-4, -4, 4, 4), self.map_item)
+        self._selection_outline.setPen(pen)
+
+        # Load the selected shape's properties into the toolbar
+        self.border_color = QColor(data.get("border_color", "#ff4444"))
+        self.fill_color = QColor(data.get("fill_color", self.border_color.name()))
+        self.fill_opacity = data.get("fill_opacity", 25)
+        self.draw_width = data.get("width", 4)
+        self._update_color_button_styles()
+
+        self.opacity_spin.blockSignals(True)
+        self.opacity_spin.setValue(self.fill_opacity)
+        self.opacity_spin.blockSignals(False)
+
+        self.width_spin.blockSignals(True)
+        self.width_spin.setValue(self.draw_width)
+        self.width_spin.blockSignals(False)
+
+    def _refresh_selected_drawing(self):
+        if self.selected_index is None or self.map_item is None:
+            return
+        idx = self.selected_index
+        old_item = self.drawing_items[idx]
+        if old_item.scene():
+            self.scene.removeItem(old_item)
+
+        new_item = create_drawing_item(self.drawings[idx], parent=self.map_item)
+        if idx + 1 < len(self.drawing_items):
+            new_item.stackBefore(self.drawing_items[idx + 1])
+        self.drawing_items[idx] = new_item
+
+        # Refresh highlight box and sync to player screen
+        self._select_drawing(idx)
+        self.drawings_changed.emit(self.drawings)
+
+    def _delete_selected_drawing(self):
+        if self.selected_index is None:
+            return
+        idx = self.selected_index
+        self.drawings.pop(idx)
+        item = self.drawing_items.pop(idx)
+        if item.scene():
+            self.scene.removeItem(item)
+        self._select_drawing(None)
+        self.drawings_changed.emit(self.drawings)
 
     def _pick_border_color(self):
         color = QColorDialog.getColor(self.border_color, self, "Select Border Color")
         if color.isValid():
             self.border_color = color
             self._update_color_button_styles()
+            if self.selected_index is not None:
+                self.drawings[self.selected_index]["border_color"] = color.name()
+                self._refresh_selected_drawing()
 
     def _pick_fill_color(self):
         color = QColorDialog.getColor(self.fill_color, self, "Select Fill Color")
         if color.isValid():
             self.fill_color = color
             self._update_color_button_styles()
+            if self.selected_index is not None:
+                self.drawings[self.selected_index]["fill_color"] = color.name()
+                self._refresh_selected_drawing()
+
+    def _on_opacity_changed(self, value: int):
+        self.fill_opacity = value
+        if self.selected_index is not None:
+            self.drawings[self.selected_index]["fill_opacity"] = value
+            self._refresh_selected_drawing()
+
+    def _on_width_changed(self, value: int):
+        self.draw_width = value
+        if self.selected_index is not None:
+            self.drawings[self.selected_index]["width"] = value
+            self._refresh_selected_drawing()
 
     def _update_color_button_styles(self):
         for btn, color in (
@@ -211,6 +311,7 @@ class ControlScreen(QMainWindow):
     def _undo_drawing(self):
         if not self.drawings:
             return
+        self._select_drawing(None)
         self.drawings.pop()
         item = self.drawing_items.pop()
         if item.scene():
@@ -218,6 +319,7 @@ class ControlScreen(QMainWindow):
         self.drawings_changed.emit(self.drawings)
 
     def _clear_drawings(self):
+        self._select_drawing(None)
         for item in self.drawing_items:
             if item.scene():
                 self.scene.removeItem(item)
@@ -273,6 +375,9 @@ class ControlScreen(QMainWindow):
         self.drawing_items.clear()
         self._preview_item = None
         self._active_drawing_data = None
+        self.selected_index = None
+        self._selection_outline = None
+        self.delete_selected_button.setEnabled(False)
 
         is_svg = file_path.lower().endswith('.svg')
         if is_svg:
@@ -358,6 +463,19 @@ class ControlScreen(QMainWindow):
             elif self.active_tool == "calibrate":
                 self._calibrating_start = self._map_event_to_local(event)
                 self._update_calibration_box(self._calibrating_start, self._calibrating_start)
+            elif self.active_tool == "select":
+                scene_pos = self.view.mapToScene(event.position().toPoint())
+                # Small hit box in scene space so thin lines/freehand strokes are easy to click
+                scale = max(self.view.transform().m11(), 0.01)
+                tol = 6.0 / scale
+                hit_rect = QRectF(scene_pos.x() - tol, scene_pos.y() - tol, tol * 2, tol * 2)
+
+                matched_index = None
+                for item in self.scene.items(hit_rect):
+                    if item in self.drawing_items:
+                        matched_index = self.drawing_items.index(item)
+                        break
+                self._select_drawing(matched_index)
             else:
                 local_pos = self._map_event_to_local(event)
                 pt = [local_pos.x(), local_pos.y()]
@@ -494,3 +612,13 @@ class ControlScreen(QMainWindow):
         self._save_history()
         self.closing.emit()
         super().closeEvent(event)
+
+    def keyPressEvent(self, event):
+        if (
+                event.key() in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace)
+                and self.selected_index is not None
+                and not isinstance(self.focusWidget(), (QLineEdit, QSpinBox))
+        ):
+            self._delete_selected_drawing()
+            return
+        super().keyPressEvent(event)

@@ -1,18 +1,12 @@
 import PyInstaller.__main__
 
-def build():
-    entry_point = 'main.py'
-
-    args = [
-        entry_point,
-        '--onefile',
-        '--noconsole',
-        '--name=Tabletop Map Tool',
-        '--add-data=styles.qss;.',
-        '--clean',
-    ]
-
-    PyInstaller.__main__.run(args)
-
-if __name__ == "__main__":
-    build()
+PyInstaller.__main__.run([
+    "main.py",
+    "--name=TTRPG_MapTool",
+    "--onefile",
+    "--windowed",
+    "--clean",
+    "--add-data=styles.qss;.",
+    "--hidden-import=PyQt6.QtSvg",
+    "--hidden-import=PyQt6.QtSvgWidgets",
+])
