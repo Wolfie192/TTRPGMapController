@@ -1,16 +1,23 @@
 import json
 from PyQt6.QtWidgets import (
-QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QPushButton,
-QLabel, QFileDialog,  QGraphicsView, QGraphicsScene, QGraphicsPixmapItem,
-QSlider, QLineEdit, QApplication
+    QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QPushButton,
+    QLabel, QFileDialog, QGraphicsView, QGraphicsScene, QGraphicsPixmapItem,
+    QSlider, QLineEdit, QApplication, QButtonGroup, QColorDialog, QSpinBox,
+    QGraphicsRectItem
 )
-from PyQt6.QtGui import QPixmap, QMouseEvent, QTransform, QIntValidator, QPainter
-from PyQt6.QtCore import Qt, QPointF, pyqtSignal
+from PyQt6.QtGui import QPixmap, QMouseEvent, QTransform, QIntValidator, QPainter, QColor, QPen
+from PyQt6.QtCore import Qt, QPointF, QRectF, pyqtSignal
 from PyQt6.QtSvgWidgets import QGraphicsSvgItem
+
+from drawings import create_drawing_item
+
 
 class ControlScreen(QMainWindow):
     map_loaded = pyqtSignal(str, float)
     view_state_changed = pyqtSignal(QPointF, float, float)
+    drawings_changed = pyqtSignal(list)
+    preview_changed = pyqtSignal(object)
+    calibrate_grid_requested = pyqtSignal(float)
     closing = pyqtSignal()
 
     def __init__(self):
@@ -24,7 +31,7 @@ class ControlScreen(QMainWindow):
 
         self.scene = QGraphicsScene(self)
         self.scene.setSceneRect(-100000, -100000, 200000, 200000)
-        self.view =  QGraphicsView(self.scene)
+        self.view = QGraphicsView(self.scene)
         self.view.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform)
         self.view.setDragMode(QGraphicsView.DragMode.NoDrag)
         self.view.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -45,6 +52,20 @@ class ControlScreen(QMainWindow):
         self._pan = False
         self._pan_start_point = QPointF()
 
+        # Drawing state
+        self.active_tool = "pan"
+        self.border_color = QColor("#ff4444")
+        self.fill_color = QColor("#ff4444")
+        self.fill_opacity = 25  # 0% = clear, 100% = solid
+        self.draw_width = 4
+        self.drawings = []
+        self.drawing_items = []
+        self._active_drawing_data = None
+        self._preview_item = None
+        self._calibrating_start = None
+        self._calibration_item = None
+
+        # --- Row 1: Map & Scale Controls ---
         controls_layout = QHBoxLayout()
         main_layout.addLayout(controls_layout)
 
@@ -91,10 +112,118 @@ class ControlScreen(QMainWindow):
         controls_layout.addWidget(self.scale_input)
         controls_layout.addWidget(QLabel("%"))
 
+        # --- Row 2: Drawing & AoE Controls ---
+        draw_layout = QHBoxLayout()
+        main_layout.addLayout(draw_layout)
+
+        self.tool_group = QButtonGroup(self)
+        self.tool_group.setExclusive(True)
+
+        tools = [
+            ("Pan", "pan"),
+            ("Free Draw", "freehand"),
+            ("Circle", "circle"),
+            ("Rect", "rect"),
+            ("Cone", "cone"),
+            ("Line", "line"),
+            ("Calibrate", "calibrate"),
+        ]
+        for label, tool_id in tools:
+            btn = QPushButton(label)
+            btn.setCheckable(True)
+            if tool_id == "pan":
+                btn.setChecked(True)
+            btn.clicked.connect(lambda checked, t=tool_id: self._set_tool(t))
+            self.tool_group.addButton(btn)
+            draw_layout.addWidget(btn)
+
+        self.border_color_button = QPushButton("Border")
+        self.border_color_button.clicked.connect(self._pick_border_color)
+        draw_layout.addWidget(self.border_color_button)
+
+        self.fill_color_button = QPushButton("Fill")
+        self.fill_color_button.clicked.connect(self._pick_fill_color)
+        draw_layout.addWidget(self.fill_color_button)
+
+        self._update_color_button_styles()
+
+        draw_layout.addWidget(QLabel("Fill %:"))
+        self.opacity_spin = QSpinBox()
+        self.opacity_spin.setRange(0, 100)
+        self.opacity_spin.setSingleStep(10)
+        self.opacity_spin.setSuffix("%")
+        self.opacity_spin.setValue(self.fill_opacity)
+        self.opacity_spin.valueChanged.connect(lambda v: setattr(self, "fill_opacity", v))
+        draw_layout.addWidget(self.opacity_spin)
+
+        draw_layout.addWidget(QLabel("Width:"))
+        self.width_spin = QSpinBox()
+        self.width_spin.setRange(0, 50)
+        self.width_spin.setValue(self.draw_width)
+        self.width_spin.valueChanged.connect(lambda v: setattr(self, "draw_width", v))
+        draw_layout.addWidget(self.width_spin)
+
+        self.undo_button = QPushButton("Undo")
+        self.undo_button.clicked.connect(self._undo_drawing)
+        draw_layout.addWidget(self.undo_button)
+
+        self.clear_drawings_button = QPushButton("Clear Drawings")
+        self.clear_drawings_button.clicked.connect(self._clear_drawings)
+        draw_layout.addWidget(self.clear_drawings_button)
+
         self.view.mousePressEvent = self._view_mouse_press_event
         self.view.mouseMoveEvent = self._view_mouse_move_event
         self.view.mouseReleaseEvent = self._view_mouse_release_event
         self.view.wheelEvent = self._view_wheel_event
+
+    def _set_tool(self, tool_id: str):
+        self.active_tool = tool_id
+        if tool_id == "pan":
+            self.view.setCursor(Qt.CursorShape.ArrowCursor)
+        else:
+            self.view.setCursor(Qt.CursorShape.CrossCursor)
+
+    def _pick_border_color(self):
+        color = QColorDialog.getColor(self.border_color, self, "Select Border Color")
+        if color.isValid():
+            self.border_color = color
+            self._update_color_button_styles()
+
+    def _pick_fill_color(self):
+        color = QColorDialog.getColor(self.fill_color, self, "Select Fill Color")
+        if color.isValid():
+            self.fill_color = color
+            self._update_color_button_styles()
+
+    def _update_color_button_styles(self):
+        for btn, color in (
+            (self.border_color_button, self.border_color),
+            (self.fill_color_button, self.fill_color),
+        ):
+            text_color = "#000000" if color.lightness() > 140 else "#ffffff"
+            btn.setStyleSheet(f"background-color: {color.name()}; color: {text_color};")
+
+    def _update_color_button_style(self):
+        self.color_button.setStyleSheet(
+            f"background-color: {self.draw_color.name()}; color: #ffffff;"
+        )
+
+    def _undo_drawing(self):
+        if not self.drawings:
+            return
+        self.drawings.pop()
+        item = self.drawing_items.pop()
+        if item.scene():
+            self.scene.removeItem(item)
+        self.drawings_changed.emit(self.drawings)
+
+    def _clear_drawings(self):
+        for item in self.drawing_items:
+            if item.scene():
+                self.scene.removeItem(item)
+        self.drawings.clear()
+        self.drawing_items.clear()
+        self.drawings_changed.emit(self.drawings)
 
     def _load_history(self):
         try:
@@ -122,13 +251,10 @@ class ControlScreen(QMainWindow):
             self._save_current_map_state()
             file_path = file_dialog.selectedFiles()[0]
             self.current_map_path = file_path
-            
+
             state = self.map_history.get(self.current_map_path)
-            if state:
-                self.current_rotation = state.get("rotation", 0)
-            else:
-                self.current_rotation = 0
-                
+            self.current_rotation = state.get("rotation", 0) if state else 0
+
             self._display_map(file_path, state)
             self.recenter_map_button.setEnabled(True)
             self.rotate_map_button.setEnabled(True)
@@ -143,7 +269,11 @@ class ControlScreen(QMainWindow):
 
     def _display_map(self, file_path: str, state=None):
         self.scene.clear()
-        
+        self.drawings.clear()
+        self.drawing_items.clear()
+        self._preview_item = None
+        self._active_drawing_data = None
+
         is_svg = file_path.lower().endswith('.svg')
         if is_svg:
             self.map_item = QGraphicsSvgItem(file_path)
@@ -159,8 +289,6 @@ class ControlScreen(QMainWindow):
             self.original_pixmap = pixmap
 
         self.scene.addItem(self.map_item)
-
-        # Set transform origin to center for rotation
         self.map_item.setTransformOriginPoint(self.map_item.boundingRect().center())
         self.view.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorViewCenter)
 
@@ -168,15 +296,13 @@ class ControlScreen(QMainWindow):
             self.map_item.setPos(QPointF(state["pos"][0], state["pos"][1]))
             self.zoom_factor = state.get("zoom_factor", 1.0)
             self.current_rotation = state.get("rotation", 0)
-            
-            # Update UI
+
             val = int(self.zoom_factor * 100)
             self.scale_slider.blockSignals(True)
             self.scale_slider.setValue(val)
             self.scale_slider.blockSignals(False)
             self.scale_input.setText(str(val))
         else:
-            # Center the map item on the scene origin
             self.map_item.setPos(-self.map_item.boundingRect().center())
             self.zoom_factor = 1.0
 
@@ -186,14 +312,13 @@ class ControlScreen(QMainWindow):
             self.scale_slider.setValue(int(self.zoom_factor * 100))
 
         self.map_item.setRotation(self.current_rotation)
-        
+
         self.map_loaded.emit(file_path, self.current_rotation)
         self._emit_map_view_state()
 
     def _rotate_map(self):
         if self.map_item is None:
             return
-
         self.current_rotation = (self.current_rotation + 90) % 360
         self.map_item.setRotation(self.current_rotation)
         self._emit_map_view_state()
@@ -201,36 +326,114 @@ class ControlScreen(QMainWindow):
     def _recenter_map(self):
         if self.map_item is None:
             return
-
-        # Move the center of the map image to the center of the screen (origin)
         self.map_item.setPos(-self.map_item.boundingRect().center())
         self.view.centerOn(0, 0)
         self._emit_map_view_state()
 
+    def _map_event_to_local(self, event: QMouseEvent) -> QPointF:
+        scene_pos = self.view.mapToScene(event.position().toPoint())
+        return self.map_item.mapFromScene(scene_pos)
+
+    def _update_preview_item(self):
+        if self._preview_item and self._preview_item.scene():
+            self.scene.removeItem(self._preview_item)
+        self._preview_item = create_drawing_item(self._active_drawing_data, parent=self.map_item)
+        self.preview_changed.emit(self._active_drawing_data)
+
+    def _update_calibration_box(self, start: QPointF, end: QPointF):
+        if self._calibration_item and self._calibration_item.scene():
+            self.scene.removeItem(self._calibration_item)
+        rect = QRectF(start, end).normalized()
+        pen = QPen(QColor("#00ffcc"), 2, Qt.PenStyle.DashLine)
+        pen.setCosmetic(True)  # Keeps the dashed line crisp at any zoom level
+        self._calibration_item = QGraphicsRectItem(rect, self.map_item)
+        self._calibration_item.setPen(pen)
+
     def _view_mouse_press_event(self, event: QMouseEvent):
         if event.button() == Qt.MouseButton.LeftButton and self.map_item:
-            self._pan = True
-            self._pan_start_point = self.view.mapToScene(event.position().toPoint())
-            self.view.setCursor(Qt.CursorShape.ClosedHandCursor)
+            if self.active_tool == "pan":
+                self._pan = True
+                self._pan_start_point = self.view.mapToScene(event.position().toPoint())
+                self.view.setCursor(Qt.CursorShape.ClosedHandCursor)
+            elif self.active_tool == "calibrate":
+                self._calibrating_start = self._map_event_to_local(event)
+                self._update_calibration_box(self._calibrating_start, self._calibrating_start)
+            else:
+                local_pos = self._map_event_to_local(event)
+                pt = [local_pos.x(), local_pos.y()]
+                if self.active_tool == "freehand":
+                    self._active_drawing_data = {
+                        "type": "freehand",
+                        "border_color": self.border_color.name(),
+                        "width": self.draw_width,
+                        "points": [pt],
+                    }
+                else:
+                    self._active_drawing_data = {
+                        "type": self.active_tool,
+                        "border_color": self.border_color.name(),
+                        "fill_color": self.fill_color.name(),
+                        "fill_opacity": self.fill_opacity,
+                        "width": self.draw_width,
+                        "start": pt,
+                        "end": pt,
+                    }
+                self._update_preview_item()
         super(QGraphicsView, self.view).mousePressEvent(event)
 
     def _view_mouse_move_event(self, event: QMouseEvent):
         if self._pan and self.map_item:
             current_mouse_pos_scene = self.view.mapToScene(event.position().toPoint())
             delta_scene = current_mouse_pos_scene - self._pan_start_point
-
             self.map_item.setPos(self.map_item.pos() + delta_scene)
-
             self._pan_start_point = current_mouse_pos_scene
             self._emit_map_view_state()
+        elif self._calibrating_start is not None and self.map_item:
+            local_pos = self._map_event_to_local(event)
+            self._update_calibration_box(self._calibrating_start, local_pos)
+        elif self._active_drawing_data and self.map_item:
+            local_pos = self._map_event_to_local(event)
+            pt = [local_pos.x(), local_pos.y()]
+            if self._active_drawing_data["type"] == "freehand":
+                self._active_drawing_data["points"].append(pt)
+            else:
+                self._active_drawing_data["end"] = pt
+            self._update_preview_item()
         super(QGraphicsView, self.view).mouseMoveEvent(event)
 
     def _view_mouse_release_event(self, event: QMouseEvent):
         if event.button() == Qt.MouseButton.LeftButton:
-            self._pan = False
-            self.view.setCursor(Qt.CursorShape.ArrowCursor)
-            self._emit_map_view_state()
+            if self._pan:
+                self._pan = False
+                self.view.setCursor(Qt.CursorShape.ArrowCursor)
+                self._emit_map_view_state()
+            elif self._calibrating_start is not None and self.map_item:
+                local_end = self._map_event_to_local(event)
+                rect = QRectF(self._calibrating_start, local_end).normalized()
+
+                if self._calibration_item and self._calibration_item.scene():
+                    self.scene.removeItem(self._calibration_item)
+                self._calibration_item = None
+                self._calibrating_start = None
+
+                # Average width and height so slightly off-square drags still work cleanly
+                square_local_size = (rect.width() + rect.height()) / 2.0
+                if square_local_size > 2.0:
+                    self.calibrate_grid_requested.emit(square_local_size)
+            elif self._active_drawing_data and self.map_item:
+                self.drawings.append(self._active_drawing_data)
+                if self._preview_item:
+                    self.drawing_items.append(self._preview_item)
+                self._preview_item = None
+                self._active_drawing_data = None
+                self.preview_changed.emit(None)
+                self.drawings_changed.emit(self.drawings)
         super(QGraphicsView, self.view).mouseReleaseEvent(event)
+
+    def apply_calibrated_zoom(self, zoom_factor: float):
+        val = int(round(zoom_factor * 100))
+        clamped = max(self.scale_slider.minimum(), min(self.scale_slider.maximum(), val))
+        self.scale_slider.setValue(clamped)
 
     def _view_wheel_event(self, event):
         zoom_factor = 1.15
@@ -239,8 +442,6 @@ class ControlScreen(QMainWindow):
             new_value = int(current_value * zoom_factor)
         else:
             new_value = int(current_value / zoom_factor)
-        
-        # Clamp value and set slider, which triggers synchronization
         self.scale_slider.setValue(max(self.scale_slider.minimum(), min(self.scale_slider.maximum(), new_value)))
 
     def _apply_view_transform(self):

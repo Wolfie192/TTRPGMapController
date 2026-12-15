@@ -98,3 +98,17 @@ QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal,
 QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
     background: none;
 }
+
+QPushButton:checked {
+    background-color: #8b7355;
+    border-color: #e0d8c7;
+    color: #2a2520;
+}
+
+QSpinBox {
+    background-color: #2a2520;
+    border: 1px solid #8b7355;
+    border-radius: 3px;
+    color: #e0d8c7;
+    padding: 3px;
+}

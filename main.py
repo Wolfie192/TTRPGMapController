@@ -17,6 +17,10 @@ class MapControllerApp(QApplication):
 
         self.control_screen.map_loaded.connect(self.player_screen.load_map)
         self.control_screen.view_state_changed.connect(self.player_screen.update_map_view)
+        self.control_screen.drawings_changed.connect(self.player_screen.update_drawings)
+        self.control_screen.preview_changed.connect(self.player_screen.update_preview)
+        self.control_screen.calibrate_grid_requested.connect(self.player_screen.calibrate_grid)
+        self.player_screen.calibrated_zoom_ready.connect(self.control_screen.apply_calibrated_zoom)
 
         self.control_screen.closing.connect(self._on_control_screen_closing)
 
